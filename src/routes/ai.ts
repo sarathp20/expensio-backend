@@ -4,6 +4,7 @@ import { HttpError, text } from '../lib/http'
 import { runAgent, type ChatMessage } from '../lib/agent'
 import { buildHistory, fromHistory, isDay, type CategoryRef, type HistoryEntry } from '../lib/interpret'
 import { readMessage } from '../lib/readMessage'
+import { profileOf } from '../lib/household'
 import { createLimiter } from '../lib/rateLimit'
 import { currentUser, optionalAuth, requireAuth } from '../middleware/auth'
 
@@ -36,19 +37,20 @@ const useQuota = (userId: string | null, ip = 'unknown') => {
 }
 
 router.post('/', optionalAuth, async (req, res) => {
-  const userId = res.locals.user ? currentUser(res).id : null
+  const user = res.locals.user ? currentUser(res) : null
   const message = text(req.body.message, 'Message', 500)
   const today = isDay(req.body.today) ? req.body.today : new Date().toISOString().slice(0, 10)
 
   let categories: CategoryRef[]
   let past: HistoryEntry[] = []
-  if (userId) {
-    [categories, past] = await Promise.all([
+  if (user) {
+    const { householdId } = user
+    ;[categories, past] = await Promise.all([
       prisma.category.findMany({
-        where: { userId }, select: { id: true, name: true, icon: true, budget: true }, orderBy: { sortOrder: 'asc' },
+        where: { householdId }, select: { id: true, name: true, icon: true, budget: true }, orderBy: { sortOrder: 'asc' },
       }),
       prisma.expense.findMany({
-        where: { userId }, select: { description: true, categoryId: true }, orderBy: { createdAt: 'desc' }, take: 1000,
+        where: { householdId }, select: { description: true, categoryId: true }, orderBy: { createdAt: 'desc' }, take: 1000,
       }),
     ])
   } else {
@@ -58,7 +60,7 @@ router.post('/', optionalAuth, async (req, res) => {
   const labels = new Map(past.map(e => [e.description.trim().toLowerCase().replace(/\s+/g, ' '), e.description]).reverse() as [string, string][])
   const known = fromHistory(message, history, labels, categories, today)
   if (known) return void res.json({ intent: 'expense', items: known })
-  useQuota(userId, req.ip)
+  useQuota(user?.id ?? null, req.ip)
 
   res.json(await readMessage(message, categories, history, today))
 })
@@ -79,21 +81,29 @@ const dayFormatter = (timeZone: unknown) => {
   }
 }
 
-// The agent reads this user's data and nothing else, and it can only suggest changes, never make them.
+/** Two people can have the same name, and the AI only sees names */
+const tellApart = (members: { id: string; name: string }[]) =>
+  new Map(members.map((m, i) => [m.id, members.findIndex(x => x.name === m.name) === i ? m.name : `${m.name} (${i + 1})`]))
+
+// The agent reads what this user can see and nothing else, and it can only suggest changes, never make them.
 router.post('/ask', requireAuth, async (req, res) => {
   const user = currentUser(res)
   const messages = readMessages(req.body.messages)
   const days = dayFormatter(req.body.timeZone)
-  const [categories, goals, expenses] = await Promise.all([
-    prisma.category.findMany({ where: { userId: user.id }, select: { id: true, name: true, budget: true }, orderBy: { sortOrder: 'asc' } }),
-    prisma.goal.findMany({ where: { userId: user.id }, select: { name: true, target: true, saved: true, dueDate: true } }),
-    prisma.expense.findMany({ where: { userId: user.id }, orderBy: { date: 'desc' } }),
+  const { householdId } = user
+  const [profile, categories, goals, expenses] = await Promise.all([
+    profileOf(user.id),
+    prisma.category.findMany({ where: { householdId }, select: { id: true, name: true, budget: true }, orderBy: { sortOrder: 'asc' } }),
+    prisma.goal.findMany({ where: { householdId }, select: { name: true, target: true, saved: true, dueDate: true } }),
+    prisma.expense.findMany({ where: { householdId }, orderBy: { date: 'desc' } }),
   ])
   useQuota(user.id, req.ip)
+  const people = tellApart(profile.members)
   const { reply, changes } = await runAgent({
-    today: days.format(new Date()), monthlyBudget: user.monthlyBudget, categories, goals,
-    expenses: expenses.map(({ id, description, amount, date, categoryId, paymentMethod, note }) =>
-      ({ id, description, amount, day: days.format(date), categoryId, paymentMethod, note })),
+    today: days.format(new Date()), monthlyBudget: profile.monthlyBudget, categories, goals,
+    ...(people.size > 1 && { people: { names: [...people.values()], asking: people.get(user.id)! } }),
+    expenses: expenses.map(({ id, description, amount, date, categoryId, paymentMethod, note, userId }) =>
+      ({ id, description, amount, day: days.format(date), categoryId, paymentMethod, note, addedBy: people.get(userId ?? '') ?? null })),
   }, messages)
   res.json({ reply, changes })
 })

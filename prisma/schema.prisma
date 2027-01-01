@@ -7,67 +7,99 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-model User {
-  id             String     @id @default(cuid())
-  email          String     @unique // always stored lower-case
-  name           String
-  passwordHash   String? // null for Google-only accounts
-  googleId       String?    @unique
-  sessionVersion Int        @default(0) // raising it signs every device out
-  monthlyBudget  Float?
-  homeLayout     Json?
-  reviewedMonth  String? // YYYY-MM, the last month whose review is finished
-  createdAt      DateTime   @default(now())
-  categories     Category[]
-  expenses       Expense[]
-  goals          Goal[]
+// Who sees the same expenses. Everyone has one; on your own it holds only you.
+model Household {
+  id            String     @id @default(cuid())
+  monthlyBudget Float?
+  reviewedMonth String? // YYYY-MM, the last month whose review is finished
+  createdAt     DateTime   @default(now())
+  members       User[]
+  categories    Category[]
+  expenses      Expense[]
+  goals         Goal[]
+  invites       Invite[]
 }
 
-// userId is null only on rows from before accounts existed. Nobody can see those
+// A link that lets one person join. Used once, then deleted.
+model Invite {
+  id          String    @id @default(cuid())
+  tokenHash   String    @unique // the link itself is never stored
+  expiresAt   DateTime
+  createdAt   DateTime  @default(now())
+  household   Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  householdId String
+  createdBy   User      @relation(fields: [createdById], references: [id], onDelete: Cascade)
+  createdById String
+
+  @@index([householdId])
+}
+
+model User {
+  id             String    @id @default(cuid())
+  email          String    @unique // always stored lower-case
+  name           String
+  passwordHash   String? // null for Google-only accounts
+  googleId       String?   @unique
+  sessionVersion Int       @default(0) // raising it signs every device out
+  homeLayout     Json?
+  createdAt      DateTime  @default(now())
+  household      Household @relation(fields: [householdId], references: [id])
+  householdId    String
+  joinedAt       DateTime  @default(now()) // when they joined this household
+  expenses       Expense[]
+  invites        Invite[]
+
+  @@index([householdId])
+}
+
+// householdId is null only on rows from before accounts existed. Nobody can see those
 // until scripts/claim.ts gives them to an account.
 model Category {
-  id        String    @id @default(cuid())
-  name      String
-  icon      String?
-  budget    Float?
-  sortOrder Int       @default(0)
-  createdAt DateTime  @default(now())
-  user      User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  userId    String?
-  expenses  Expense[]
+  id          String     @id @default(cuid())
+  name        String
+  icon        String?
+  budget      Float?
+  sortOrder   Int        @default(0)
+  createdAt   DateTime   @default(now())
+  household   Household? @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  householdId String?
+  expenses    Expense[]
 
-  @@index([userId])
+  @@index([householdId])
 }
 
 model Expense {
-  id            String   @id @default(cuid())
+  id            String     @id @default(cuid())
   description   String
   amount        Float
   subcategory   String?
   paymentMethod String?
   note          String?
-  date          DateTime @default(now())
-  createdAt     DateTime @default(now())
-  category      Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  date          DateTime   @default(now())
+  createdAt     DateTime   @default(now())
+  category      Category   @relation(fields: [categoryId], references: [id], onDelete: Cascade)
   categoryId    String
-  user          User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
-  userId        String?
+  household     Household? @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  householdId   String?
+  user          User?      @relation(fields: [userId], references: [id], onDelete: SetNull)
+  userId        String? // only who added it; the household owns it
 
-  @@index([userId, date])
+  @@index([householdId, date])
+  @@index([userId])
   @@index([categoryId])
 }
 
-// Something the user saves for. `saved` is only a count, separate from expenses.
+// Something the household saves for. `saved` is only a count, separate from expenses.
 model Goal {
-  id        String   @id @default(cuid())
-  name      String
-  icon      String?
-  target    Float
-  saved     Float    @default(0)
-  dueDate   String? // YYYY-MM-DD: a calendar day, the same in every time zone
-  createdAt DateTime @default(now())
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  userId    String
+  id          String    @id @default(cuid())
+  name        String
+  icon        String?
+  target      Float
+  saved       Float     @default(0)
+  dueDate     String? // YYYY-MM-DD: a calendar day, the same in every time zone
+  createdAt   DateTime  @default(now())
+  household   Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  householdId String
 
-  @@index([userId])
+  @@index([householdId])
 }

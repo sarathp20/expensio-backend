@@ -55,3 +55,14 @@ test('a model that never stops calling tools is cut off after four requests', as
   assert.equal(requests, 4)
   assert.ok(result.reply)
 })
+
+test('with people sharing, spending can be split by who added it', () => {
+  const people = { names: ['Sarath', 'Anu'], asking: 'Anu' }
+  const shared = { ...data, people, expenses: data.expenses.map((e, i) => ({ ...e, addedBy: ['Sarath', 'Anu', null][i]! })) }
+  const { run } = createTools(shared)
+  assert.equal((run('summarize_spending', { addedBy: 'Anu' }) as any).total, 250.5)
+  assert.deepEqual((run('summarize_spending', { groupBy: 'person' }) as any).groups.map((g: any) => [g.name, g.total]), [['Sarath', 500], ['Anu', 250.5], ['Not recorded', 100]])
+  assert.match((run('summarize_spending', { addedBy: 'Bob' }) as any).error, /Unknown person/)
+  assert.match((createTools(data).run('summarize_spending', { addedBy: 'Anu' }) as any).error, /Unknown person/)
+  assert.ok(!('groups' in createTools(data).run('summarize_spending', { groupBy: 'person' })))
+})

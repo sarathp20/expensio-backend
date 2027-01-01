@@ -2,7 +2,7 @@ import { Router } from 'express'
 import { prisma } from '../lib/prisma'
 import { amount, HttpError, optionalText, text } from '../lib/http'
 import { isDay } from '../lib/interpret'
-import { currentUser } from '../middleware/auth'
+import { householdOf } from '../middleware/auth'
 
 const router = Router()
 
@@ -18,14 +18,14 @@ const dueDate = (value: unknown): string | null => {
 const savedAmount = (value: unknown) => (value === undefined || value === 0 ? 0 : amount(value, 'Saved amount'))
 
 router.get('/', async (_req, res) => {
-  res.json(await prisma.goal.findMany({ where: { userId: currentUser(res).id }, orderBy: { createdAt: 'asc' } }))
+  res.json(await prisma.goal.findMany({ where: { householdId: householdOf(res) }, orderBy: { createdAt: 'asc' } }))
 })
 
 router.post('/', async (req, res) => {
   const { name, icon, target, saved, dueDate: due } = req.body
   res.status(201).json(await prisma.goal.create({
     data: {
-      userId: currentUser(res).id,
+      householdId: householdOf(res),
       name: text(name, 'Name', 40),
       icon: optionalText(icon, 'Icon', 16),
       target: amount(target, 'Target'),
@@ -38,7 +38,7 @@ router.post('/', async (req, res) => {
 router.put('/:id', async (req, res) => {
   const { name, icon, target, dueDate: due } = req.body
   res.json(await prisma.goal.update({
-    where: { id: req.params.id, userId: currentUser(res).id },
+    where: { id: req.params.id, householdId: householdOf(res) },
     data: {
       ...(name !== undefined && { name: text(name, 'Name', 40) }),
       ...(icon !== undefined && { icon: optionalText(icon, 'Icon', 16) }),
@@ -51,7 +51,7 @@ router.put('/:id', async (req, res) => {
 // Adds money, or takes it out when negative. `from` is the amount the app was showing: if it no longer
 // matches, this is a repeat of a request that got through, or another device was first.
 router.post('/:id/money', async (req, res) => {
-  const where = { id: req.params.id, userId: currentUser(res).id }
+  const where = { id: req.params.id, householdId: householdOf(res) }
   const { amount: change, from } = req.body
   const size = amount(typeof change === 'number' ? Math.abs(change) : change)
   const saved = round(savedAmount(from) + Math.sign(change) * size)
@@ -64,7 +64,7 @@ router.post('/:id/money', async (req, res) => {
 })
 
 router.delete('/:id', async (req, res) => {
-  await prisma.goal.delete({ where: { id: req.params.id, userId: currentUser(res).id } })
+  await prisma.goal.delete({ where: { id: req.params.id, householdId: householdOf(res) } })
   res.json({ ok: true })
 })
 

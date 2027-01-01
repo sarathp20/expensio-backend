@@ -2,11 +2,11 @@ import { Router } from 'express'
 import { OAuth2Client, type TokenPayload } from 'google-auth-library'
 import { Prisma, type User } from '@prisma/client'
 import { prisma } from '../lib/prisma'
+import { deleteUser, ownHousehold, profileOf } from '../lib/household'
 import { HttpError, optionalAmount, text } from '../lib/http'
 import { hashPassword, verifyPassword } from '../lib/password'
 import { createLimiter } from '../lib/rateLimit'
 import { createToken } from '../lib/session'
-import { starterCategories } from '../lib/starter'
 import { currentUser, requireAuth } from '../middleware/auth'
 
 const router = Router()
@@ -18,16 +18,7 @@ const failuresPerAddress = createLimiter(30, 15 * MINUTES)
 const signupsPerAddress = createLimiter(10, 60 * MINUTES)
 const googlePerAddress = createLimiter(30, 15 * MINUTES)
 
-const publicUser = (user: User) => ({
-  email: user.email,
-  name: user.name,
-  hasPassword: user.passwordHash !== null,
-  monthlyBudget: user.monthlyBudget,
-  homeLayout: user.homeLayout,
-  reviewedMonth: user.reviewedMonth,
-})
-
-const session = (user: User) => ({ token: createToken(user), user: publicUser(user) })
+const session = async (user: User) => ({ token: createToken(user), user: await profileOf(user.id) })
 
 const readEmail = (value: unknown) => {
   const email = text(value, 'Email', 254).toLowerCase()
@@ -59,9 +50,9 @@ router.post('/signup', async (req, res) => {
   signupsPerAddress.hit(address)
   try {
     const user = await prisma.user.create({
-      data: { name, email, passwordHash: await hashPassword(password), categories: { create: starterCategories() } },
+      data: { name, email, passwordHash: await hashPassword(password), household: ownHousehold() },
     })
-    res.status(201).json(session(user))
+    res.status(201).json(await session(user))
   } catch (error) {
     if (isTaken(error)) throw new HttpError(409, 'That email already has an account. Log in instead.')
     throw error
@@ -82,7 +73,7 @@ router.post('/login', async (req, res) => {
     throw new HttpError(401, 'Email or password is incorrect')
   }
   failuresPerEmail.clear(email)
-  res.json(session(user))
+  res.json(await session(user))
 })
 
 router.post('/google', async (req, res) => {
@@ -103,33 +94,35 @@ router.post('/google', async (req, res) => {
   const email = payload.email.toLowerCase()
 
   const known = await prisma.user.findUnique({ where: { googleId: payload.sub } })
-  if (known) return void res.json(session(known))
+  if (known) return void res.json(await session(known))
 
   const sameEmail = await prisma.user.findUnique({ where: { email } })
   if (sameEmail?.googleId) throw new HttpError(409, 'That email is linked to a different Google account')
   if (sameEmail) {
     // We never checked who chose this password; Google just proved who owns the email. Drop the
     // password and old sessions, so nobody who signed up with someone else's email keeps access.
+    // Their unused links go too, or they could still let someone in.
+    await prisma.invite.deleteMany({ where: { createdById: sameEmail.id } })
     const linked = await prisma.user.update({
       where: { id: sameEmail.id },
       data: { googleId: payload.sub, passwordHash: null, sessionVersion: { increment: 1 } },
     })
-    return void res.json({ ...session(linked), passwordRemoved: sameEmail.passwordHash !== null })
+    return void res.json({ ...await session(linked), passwordRemoved: sameEmail.passwordHash !== null })
   }
 
   const user = await prisma.user.create({
     data: {
       email, googleId: payload.sub,
       name: (payload.name?.trim() || email.split('@')[0]!).slice(0, 60),
-      categories: { create: starterCategories() },
+      household: ownHousehold(),
     },
   })
-  res.status(201).json(session(user))
+  res.status(201).json(await session(user))
 })
 
 router.use(requireAuth)
 
-router.get('/me', (_req, res) => { res.json(publicUser(currentUser(res))) })
+router.get('/me', async (_req, res) => { res.json(await profileOf(currentUser(res).id)) })
 
 router.put('/me', async (req, res) => {
   const { name, monthlyBudget, homeLayout, reviewedMonth } = req.body
@@ -139,18 +132,26 @@ router.put('/me', async (req, res) => {
       homeLayout.every(s => typeof s?.id === 'string' && s.id.length <= 30 && typeof s?.visible === 'boolean')
     if (!valid) throw new HttpError(400, 'Layout is not valid')
   }
-  const user = await prisma.user.update({
-    where: { id: currentUser(res).id },
+  const { id, householdId } = currentUser(res)
+  await prisma.user.update({
+    where: { id },
     data: {
       ...(name !== undefined && { name: text(name, 'Name', 60) }),
-      ...(monthlyBudget !== undefined && { monthlyBudget: optionalAmount(monthlyBudget, 'Budget') }),
-      ...(reviewedMonth !== undefined && { reviewedMonth: String(reviewedMonth) }),
       ...(homeLayout !== undefined && {
         homeLayout: homeLayout.map((s: { id: string; visible: boolean }) => ({ id: s.id, visible: s.visible })),
       }),
+      household: {
+        update: {
+          where: { id: householdId },
+          data: {
+            ...(monthlyBudget !== undefined && { monthlyBudget: optionalAmount(monthlyBudget, 'Budget') }),
+            ...(reviewedMonth !== undefined && { reviewedMonth: String(reviewedMonth) }),
+          },
+        },
+      },
     },
   })
-  res.json(publicUser(user))
+  res.json(await profileOf(id))
 })
 
 // Also how a Google-only account adds a password. Signs out every other device.
@@ -170,7 +171,7 @@ router.put('/password', async (req, res) => {
       sessionVersion: { increment: 1 },
     },
   })
-  res.json(session(updated))
+  res.json(await session(updated))
 })
 
 router.post('/logout-all', async (_req, res) => {
@@ -183,11 +184,7 @@ router.delete('/me', async (req, res) => {
   if (String(req.body.email ?? '').trim().toLowerCase() !== user.email) {
     throw new HttpError(400, 'Type your account email to confirm')
   }
-  await prisma.$transaction([
-    prisma.expense.deleteMany({ where: { userId: user.id } }),
-    prisma.category.deleteMany({ where: { userId: user.id } }),
-    prisma.user.delete({ where: { id: user.id } }),
-  ])
+  await deleteUser(user.id, user.householdId)
   res.json({ ok: true })
 })
 

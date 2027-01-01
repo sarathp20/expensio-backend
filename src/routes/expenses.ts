@@ -2,14 +2,14 @@ import { Router } from 'express'
 import { Prisma } from '@prisma/client'
 import { prisma } from '../lib/prisma'
 import { HttpError, amount, date, optionalText, paymentMethod, text } from '../lib/http'
-import { currentUser } from '../middleware/auth'
+import { currentUser, householdOf } from '../middleware/auth'
 
 const router = Router()
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
-const assertCategory = async (userId: string, id: string) => {
-  if (!(await prisma.category.findUnique({ where: { id, userId } }))) {
+const assertCategory = async (householdId: string, id: string) => {
+  if (!(await prisma.category.findUnique({ where: { id, householdId } }))) {
     throw new HttpError(400, 'That category no longer exists')
   }
   return id
@@ -17,20 +17,28 @@ const assertCategory = async (userId: string, id: string) => {
 
 router.get('/', async (_req, res) => {
   res.json(await prisma.expense.findMany({
-    where: { userId: currentUser(res).id }, orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
+    where: { householdId: householdOf(res) }, orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
   }))
 })
 
+/** Who added it. The app names someone else only when undoing a delete; anyone not in the household is left out. */
+const addedBy = async (householdId: string, self: string, value: unknown) => {
+  if (value === undefined || value === self) return self
+  const member = typeof value === 'string' && await prisma.user.findUnique({ where: { id: value, householdId } })
+  return member ? member.id : null
+}
+
 router.post('/', async (req, res) => {
-  const userId = currentUser(res).id
+  const householdId = householdOf(res)
   const { id } = req.body
   if (id !== undefined && !(typeof id === 'string' && UUID.test(id))) throw new HttpError(400, 'Id is not valid')
   const data = {
     ...(id && { id: id as string }),
-    userId,
+    householdId,
+    userId: await addedBy(householdId, currentUser(res).id, req.body.userId),
     description: text(req.body.description, 'Description', 120),
     amount: amount(req.body.amount),
-    categoryId: await assertCategory(userId, text(req.body.categoryId, 'Category', 64)),
+    categoryId: await assertCategory(householdId, text(req.body.categoryId, 'Category', 64)),
     date: req.body.date === undefined ? new Date() : date(req.body.date),
     paymentMethod: paymentMethod(req.body.paymentMethod),
     note: optionalText(req.body.note, 'Note', 500),
@@ -41,7 +49,7 @@ router.post('/', async (req, res) => {
   } catch (error) {
     // The app picks the id, so a retry after a lost reply finds the first copy instead of adding a second.
     if (id && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-      res.json(await prisma.expense.findUniqueOrThrow({ where: { id, userId } }))
+      res.json(await prisma.expense.findUniqueOrThrow({ where: { id, householdId } }))
       return
     }
     throw error
@@ -49,14 +57,14 @@ router.post('/', async (req, res) => {
 })
 
 router.put('/:id', async (req, res) => {
-  const userId = currentUser(res).id
+  const householdId = householdOf(res)
   const b = req.body
   res.json(await prisma.expense.update({
-    where: { id: req.params.id, userId },
+    where: { id: req.params.id, householdId },
     data: {
       ...(b.description !== undefined && { description: text(b.description, 'Description', 120) }),
       ...(b.amount !== undefined && { amount: amount(b.amount) }),
-      ...(b.categoryId !== undefined && { categoryId: await assertCategory(userId, text(b.categoryId, 'Category', 64)) }),
+      ...(b.categoryId !== undefined && { categoryId: await assertCategory(householdId, text(b.categoryId, 'Category', 64)) }),
       ...(b.date !== undefined && { date: date(b.date) }),
       ...(b.paymentMethod !== undefined && { paymentMethod: paymentMethod(b.paymentMethod) }),
       ...(b.note !== undefined && { note: optionalText(b.note, 'Note', 500) }),
@@ -65,7 +73,7 @@ router.put('/:id', async (req, res) => {
 })
 
 router.delete('/:id', async (req, res) => {
-  await prisma.expense.delete({ where: { id: req.params.id, userId: currentUser(res).id } })
+  await prisma.expense.delete({ where: { id: req.params.id, householdId: householdOf(res) } })
   res.json({ ok: true })
 })
 
