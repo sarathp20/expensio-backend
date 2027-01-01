@@ -1,69 +1,101 @@
-import { Router } from "express";
-import { GoogleGenAI } from '@google/genai'
-
-const genAI = new GoogleGenAI({ apiKey: process.env.GOOGLE_GENERATIVE_AI_API_KEY! })
+import { Router } from 'express'
+import { prisma } from '../lib/prisma'
+import { HttpError, text } from '../lib/http'
+import { runAgent, type ChatMessage } from '../lib/agent'
+import { buildHistory, fromHistory, isDay, type CategoryRef, type HistoryEntry } from '../lib/interpret'
+import { readMessage } from '../lib/readMessage'
+import { createLimiter } from '../lib/rateLimit'
+import { currentUser, optionalAuth, requireAuth } from '../middleware/auth'
 
 const router = Router()
 
-router.post('/', async (req, res) => {
-    const prompt = `You are an expense categorisation system.
+// Demo visitors can try the AI, but not run up the bill.
+const demoPerAddress = createLimiter(15, 60 * 60 * 1000)
+const demoOverall = createLimiter(200, 24 * 60 * 60 * 1000)
 
-The user may enter ONE or MULTIPLE expenses in a single message.
-Identify ALL expenses mentioned and return them as a JSON array.
+// Anyone can sign up, so one account cannot use the whole AI allowance either.
+const perUser = createLimiter(300, 24 * 60 * 60 * 1000)
 
-For each expense:
-1. Identify the item and amount
-2. Match to the best category from provided list
-3. Always provide 3-5 suggestions
+const demoCategories = (value: unknown): CategoryRef[] =>
+  (Array.isArray(value) ? value : []).slice(0, 50).flatMap(c =>
+    typeof c?.id === 'string' && typeof c?.name === 'string'
+      ? [{ id: c.id.slice(0, 64), name: c.name.slice(0, 40), icon: null, budget: typeof c.budget === 'number' ? c.budget : null }] : [])
 
-...existing rules...
-
-Return ONLY a valid JSON array, even for single expenses:
-[
-  {
-    "item": "string",
-    "amount": number,
-    "isCategoryFound": boolean,
-    "confidence": number,
-    "category": { "id": "...", "name": "...", "icon": "..." } or null,
-    "suggestions": [{"name": "...", "icon": "..."}]
-  }
-]
-
-Examples:
-Input: "tomato 45rs"
-Output: [{"item":"Tomato","amount":45,...}]
-
-Input: "bought tomato 45 and water 30 also paid electricity 1200"
-Output: [
-  {"item":"Tomato","amount":45,...},
-  {"item":"Water","amount":30,...},
-  {"item":"Electricity Bill","amount":1200,...}
-]
-
-User message: ${req.body.message}
-Existing categories: ${JSON.stringify(req.body.categories)}
-`
-    try {
-        const response = await genAI.models.generateContent({
-            model: process.env.GEMINI_MODEL!,
-            contents: prompt,
-        })
-        const output = response.text ?? ''
-        if (!output) {
-            return res.status(500).json({ error: 'No response from model' })
-        }
-        const clean = output.replace(/```json|```/g, '').trim()
-        try {
-            const parsed = JSON.parse(clean)
-            return res.json(parsed)
-        } catch {
-            return res.status(500).json({ error: 'Failed to parse the response' })
-        }
-    } catch (err) {
-        console.log(err)
-        return res.status(500).json({ error: 'Something went wrong' })
+const useQuota = (userId: string | null, ip = 'unknown') => {
+  if (userId) {
+    if (perUser.isBlocked(userId)) throw new HttpError(429, 'You have reached today\'s AI limit. You can still add expenses by hand.')
+    perUser.hit(userId)
+  } else {
+    const address = ip
+    if (demoPerAddress.isBlocked(address) || demoOverall.isBlocked('all')) {
+      throw new HttpError(429, 'The demo AI limit is used up for now. You can still add expenses by hand.')
     }
+    demoPerAddress.hit(address)
+    demoOverall.hit('all')
+  }
+}
+
+router.post('/', optionalAuth, async (req, res) => {
+  const userId = res.locals.user ? currentUser(res).id : null
+  const message = text(req.body.message, 'Message', 500)
+  const today = isDay(req.body.today) ? req.body.today : new Date().toISOString().slice(0, 10)
+
+  let categories: CategoryRef[]
+  let past: HistoryEntry[] = []
+  if (userId) {
+    [categories, past] = await Promise.all([
+      prisma.category.findMany({
+        where: { userId }, select: { id: true, name: true, icon: true, budget: true }, orderBy: { sortOrder: 'asc' },
+      }),
+      prisma.expense.findMany({
+        where: { userId }, select: { description: true, categoryId: true }, orderBy: { createdAt: 'desc' }, take: 1000,
+      }),
+    ])
+  } else {
+    categories = demoCategories(req.body.categories)
+  }
+  const history = buildHistory(past)
+  const labels = new Map(past.map(e => [e.description.trim().toLowerCase().replace(/\s+/g, ' '), e.description]).reverse() as [string, string][])
+  const known = fromHistory(message, history, labels, categories, today)
+  if (known) return void res.json({ intent: 'expense', items: known })
+  useQuota(userId, req.ip)
+
+  res.json(await readMessage(message, categories, history, today))
+})
+
+const readMessages = (value: unknown): ChatMessage[] => {
+  const list = (Array.isArray(value) ? value : []).slice(-7)
+  const messages = list.map(m => ({ role: m?.role === 'assistant' ? 'assistant' as const : 'user' as const, text: text(m?.text, 'Message', 2000) }))
+  while (messages[0]?.role === 'assistant') messages.shift()
+  if (messages.at(-1)?.role !== 'user') throw new HttpError(400, 'Message is required')
+  return messages
+}
+
+const dayFormatter = (timeZone: unknown) => {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: typeof timeZone === 'string' ? timeZone : 'Asia/Kolkata' })
+  } catch {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' })
+  }
+}
+
+// The agent reads this user's data and nothing else, and it can only suggest changes, never make them.
+router.post('/ask', requireAuth, async (req, res) => {
+  const user = currentUser(res)
+  const messages = readMessages(req.body.messages)
+  const days = dayFormatter(req.body.timeZone)
+  const [categories, goals, expenses] = await Promise.all([
+    prisma.category.findMany({ where: { userId: user.id }, select: { id: true, name: true, budget: true }, orderBy: { sortOrder: 'asc' } }),
+    prisma.goal.findMany({ where: { userId: user.id }, select: { name: true, target: true, saved: true, dueDate: true } }),
+    prisma.expense.findMany({ where: { userId: user.id }, orderBy: { date: 'desc' } }),
+  ])
+  useQuota(user.id, req.ip)
+  const { reply, changes } = await runAgent({
+    today: days.format(new Date()), monthlyBudget: user.monthlyBudget, categories, goals,
+    expenses: expenses.map(({ id, description, amount, date, categoryId, paymentMethod, note }) =>
+      ({ id, description, amount, day: days.format(date), categoryId, paymentMethod, note })),
+  }, messages)
+  res.json({ reply, changes })
 })
 
 export default router
