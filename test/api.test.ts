@@ -22,6 +22,7 @@ let prisma: typeof import('../src/lib/prisma').prisma
 before(async () => {
   prisma = (await import('../src/lib/prisma')).prisma
   await prisma.user.deleteMany()
+  await prisma.household.deleteMany()
   const { createApp } = await import('../src/app')
   server = createApp().listen(0)
   await new Promise(r => server.once('listening', r))
@@ -148,8 +149,10 @@ test('changing the password signs out old sessions; deleting the account removes
   const { token } = (await call('PUT', '/auth/password', { currentPassword: 'correct horse', newPassword: 'another horse' }, old)).body
   assert.equal((await call('GET', '/auth/me', undefined, old)).status, 401)
   assert.equal((await call('DELETE', '/auth/me', { email: 'other@test.dev' }, token)).status, 400)
+  const household = (await prisma.user.findUniqueOrThrow({ where: { email: 'pw@test.dev' } })).householdId
   assert.equal((await call('DELETE', '/auth/me', { email: 'pw@test.dev' }, token)).status, 200)
-  assert.equal(await prisma.category.count({ where: { user: { email: 'pw@test.dev' } } }), 0)
+  assert.equal(await prisma.household.count({ where: { id: household } }), 0)
+  assert.equal(await prisma.category.count({ where: { householdId: household } }), 0)
   assert.equal((await call('GET', '/auth/me', undefined, token)).status, 401)
 })
 
@@ -182,4 +185,146 @@ test('the last reviewed month is remembered', async () => {
   assert.equal((await call('GET', '/auth/me', undefined, token)).body.reviewedMonth, null)
   assert.equal((await call('PUT', '/auth/me', { reviewedMonth: '2026-13' }, token)).status, 400)
   assert.equal((await call('PUT', '/auth/me', { reviewedMonth: '2026-12' }, token)).body.reviewedMonth, '2026-12')
+})
+
+// ── Sharing ───────────────────────────────────────────────────────────────
+
+const get = async (path: string, token: string) => (await call('GET', path, undefined, token)).body
+const invite = async (token: string) => (await call('POST', '/household/invite', undefined, token)).body.token as string
+const join = (link: string, token: string) => call('POST', '/household/join', { token: link }, token)
+const add = async (token: string, description: string, over: object = {}) =>
+  (await call('POST', '/expenses', { description, amount: 10, categoryId: (await get('/categories', token))[0].id, ...over }, token)).body
+const pair = async (name: string) => {
+  const [a, b] = [await signup(`${name}1@test.dev`), await signup(`${name}2@test.dev`)]
+  assert.equal((await join(await invite(a), b)).status, 200)
+  return [a, b] as const
+}
+
+test('sharing: joining brings everything together, and both can change it', async () => {
+  const [a, b] = [await signup('join1@test.dev'), await signup('join2@test.dev')]
+  await call('PUT', '/auth/me', { monthlyBudget: 30000, reviewedMonth: '2026-12' }, a)
+  await call('PUT', '/auth/me', { monthlyBudget: 999 }, b)
+  const catsA = await get('/categories', a), catsB = await get('/categories', b)
+  await call('PUT', `/categories/${catsA[1].id}`, { budget: 5000 }, a)
+  await call('PUT', `/categories/${catsB[1].id}`, { name: 'GROCERIES', budget: 1 }, b)
+  const own = (await call('POST', '/categories', { name: 'Yoga' }, b)).body
+  const mine = await add(a, 'Milk', { categoryId: catsA[1].id })
+  const hers = await add(b, 'Rice', { categoryId: catsB[1].id })
+  await add(b, 'Class', { categoryId: own.id })
+  await call('POST', '/goals', { name: 'Goa', target: 100 }, b)
+
+  const link = await invite(a)
+  const look = await call('POST', '/household/invite/look', { token: link })
+  assert.deepEqual([look.status, look.body.name], [200, 'Test'])
+  const joined = await join(link, b)
+  assert.equal(joined.status, 200)
+  assert.equal(joined.body.members.length, 2)
+  assert.equal(joined.body.monthlyBudget, 30000)
+  assert.equal(joined.body.reviewedMonth, '2026-12')
+
+  for (const path of ['/expenses', '/categories', '/goals']) assert.deepEqual(await get(path, a), await get(path, b))
+  const cats = await get('/categories', a), list = await get('/expenses', a)
+  assert.deepEqual(cats.map((c: any) => c.name), [...catsA.map((c: any) => c.name), 'Yoga'])
+  assert.equal(cats[1].budget, 5000)
+  assert.equal(list.length, 3)
+  const rice = list.find((e: any) => e.id === hers.id)
+  assert.equal(rice.categoryId, catsA[1].id)
+  const [meA, meB] = [await get('/auth/me', a), await get('/auth/me', b)]
+  assert.equal(rice.userId, meB.id)
+  assert.equal(mine.userId, meA.id)
+
+  // either can edit, delete and set budgets; who added it stays
+  const edited = await call('PUT', `/expenses/${mine.id}`, { amount: 99 }, b)
+  assert.deepEqual([edited.body.amount, edited.body.userId], [99, meA.id])
+  assert.equal((await call('DELETE', `/expenses/${hers.id}`, undefined, a)).status, 200)
+  await call('PUT', '/auth/me', { monthlyBudget: 100 }, b)
+  assert.equal((await get('/auth/me', a)).monthlyBudget, 100)
+  // but name and layout are their own
+  await call('PUT', '/auth/me', { name: 'Anu', homeLayout: [{ id: 'recent', visible: false }] }, b)
+  assert.deepEqual([(await get('/auth/me', a)).name, (await get('/auth/me', a)).homeLayout], ['Test', null])
+  // an undone delete keeps who added it, and nobody outside can be named
+  const outsider = await get('/auth/me', await signup('join3@test.dev'))
+  assert.equal((await add(a, 'Rice', { userId: meB.id })).userId, meB.id)
+  assert.equal((await add(a, 'Old', { userId: null })).userId, null)
+  assert.equal((await add(a, 'Odd', { userId: outsider.id })).userId, null)
+})
+
+test('sharing: a link works once, expires, and can be cancelled', async () => {
+  const [a, b, c] = [await signup('link1@test.dev'), await signup('link2@test.dev'), await signup('link3@test.dev')]
+  const used = await invite(a)
+  assert.equal((await join(used, a)).status, 409)
+  assert.equal((await join(used, b)).status, 200)
+  assert.equal((await join(used, c)).status, 404)
+  assert.equal((await call('POST', '/household/invite/look', { token: used })).status, 404)
+  for (const bad of [undefined, '', 'nope', { a: 1 }]) assert.equal((await call('POST', '/household/join', { token: bad }, c)).status, 404)
+
+  const cancelled = await invite(b)
+  assert.equal((await get('/auth/me', a)).openInvites, 1)
+  await call('DELETE', '/household/invite', undefined, a)
+  assert.equal((await join(cancelled, c)).status, 404)
+
+  const old = await invite(a)
+  await prisma.invite.updateMany({ data: { expiresAt: new Date(Date.now() - 1000) } })
+  assert.equal((await join(old, c)).status, 404)
+  assert.equal((await get('/auth/me', a)).openInvites, 0)
+  for (let i = 0; i < 5; i++) await invite(a)
+  assert.equal((await call('POST', '/household/invite', undefined, a)).status, 429)
+  for (const [method, path] of [['POST', '/household/invite'], ['DELETE', '/household/invite'], ['POST', '/household/join'], ['DELETE', '/household/members/x']] as const) {
+    assert.equal((await call(method, path)).status, 401)
+  }
+  assert.ok(!(await prisma.invite.findMany()).some(i => JSON.stringify(i).includes(old)))
+})
+
+test('sharing: two people opening the same link at once, only one gets in', async () => {
+  const a = await signup('race0@test.dev')
+  const others = [await signup('race1@test.dev'), await signup('race2@test.dev')]
+  const link = await invite(a)
+  const results = await Promise.all(others.map(t => join(link, t)))
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 404])
+  assert.equal((await get('/auth/me', a)).members.length, 2)
+})
+
+test('sharing: someone who already shares must stop first, and loses nothing by trying', async () => {
+  const [a, b] = await pair('busy')
+  await add(b, 'Kept')
+  const link = await invite(await signup('busy3@test.dev'))
+  assert.equal((await join(link, b)).status, 409)
+  assert.equal((await get('/expenses', a)).length, 1)
+  assert.equal((await call('POST', '/household/invite/look', { token: link })).status, 200) // still unused
+})
+
+test('sharing: leaving, removing and deleting keep what is shared', async () => {
+  const [a, b] = await pair('leave')
+  await add(a, 'From a'); await add(b, 'From b')
+  const [idA, idB] = [(await get('/auth/me', a)).id, (await get('/auth/me', b)).id]
+  const waiting = await invite(b)
+  assert.equal((await call('DELETE', `/household/members/${idA}`, undefined, b)).status, 403) // a was there first
+  assert.equal((await call('DELETE', `/household/members/${idB}`, undefined, a)).status, 200)
+  assert.equal((await join(waiting, b)).status, 404) // an old link is no way back in
+  assert.deepEqual(await get('/expenses', b), [])
+  assert.equal((await get('/categories', b)).length, 7)
+  assert.equal((await get('/expenses', a)).length, 2)
+  assert.equal((await call('DELETE', `/household/members/${idA}`, undefined, a)).status, 409) // alone again
+  assert.equal((await call('DELETE', `/household/members/${idB}`, undefined, a)).status, 404)
+
+  // the first one leaves: the other keeps everything
+  const [c, d] = await pair('first')
+  await add(c, 'From c')
+  assert.equal((await call('DELETE', `/household/members/${(await get('/auth/me', c)).id}`, undefined, c)).body.members.length, 1)
+  assert.deepEqual([(await get('/expenses', c)).length, (await get('/expenses', d)).length], [0, 1])
+
+  // deleting an account leaves the shared expenses, without a name
+  const [e, f] = await pair('gone')
+  await add(e, 'From e')
+  assert.equal((await call('DELETE', '/auth/me', { email: 'gone1@test.dev' }, e)).status, 200)
+  const left = await get('/expenses', f)
+  assert.deepEqual(left.map((x: any) => [x.description, x.userId]), [['From e', null]])
+  assert.ok((await get('/categories', f)).length > 0)
+})
+
+test('sharing: links made before Google proved the email stop working', async () => {
+  const squatter = await signup('owner@test.dev')
+  const link = await invite(squatter)
+  await call('POST', '/auth/google', { credential: JSON.stringify({ sub: 'g9', email: 'owner@test.dev', email_verified: true }) })
+  assert.equal((await join(link, await signup('late@test.dev'))).status, 404)
 })

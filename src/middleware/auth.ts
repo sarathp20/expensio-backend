@@ -10,6 +10,9 @@ export const currentUser = (res: Response): User => {
   return res.locals.user
 }
 
+/** Whose data they see and change: their own, shared with everyone in the household */
+export const householdOf = (res: Response) => currentUser(res).householdId
+
 export const requireAuth: RequestHandler = async (req, res, next) => {
   const session = readToken(req.headers.authorization?.replace(/^Bearer /, ''))
   const user = session && await prisma.user.findUnique({ where: { id: session.userId } })

@@ -5,6 +5,7 @@ import { generate } from './model'
 
 export interface AgentExpense {
   id: string; description: string; amount: number; day: string; categoryId: string; paymentMethod: string | null; note: string | null
+  addedBy?: string | null // a name from people.names; null when it is not known
 }
 export interface AgentGoal { name: string; target: number; saved: number; dueDate: string | null }
 export interface AgentData {
@@ -12,6 +13,7 @@ export interface AgentData {
   monthlyBudget: number | null
   categories: { id: string; name: string; budget: number | null }[]
   goals: AgentGoal[]
+  people?: { names: string[]; asking: string } // only when several share
   expenses: AgentExpense[] // newest first
 }
 
@@ -28,21 +30,22 @@ export type Change =
 const MAX_STEPS = 4
 const MAX_CHANGES = 20
 
-const range = {
+const rangeFor = (people: AgentData['people']) => ({
   from: { type: 'string', description: 'First day, YYYY-MM-DD. Leave out for no start.' },
   to: { type: 'string', description: 'Last day, included, YYYY-MM-DD. Leave out for no end.' },
   categoryIds: { type: 'array', items: { type: 'string' } },
   search: { type: 'string', description: 'Words that must appear in the description or note' },
   paymentMethod: { type: 'string', enum: [...PAYMENT_METHODS] },
-}
+  ...(people && { addedBy: { type: 'string', enum: people.names, description: 'Only expenses this person added' } }),
+})
 
-const TOOLS: FunctionDeclaration[] = [
+const toolsFor = (people: AgentData['people']): FunctionDeclaration[] => [
   {
     name: 'summarize_spending',
     description: 'Exact total, count and average of matching expenses, optionally split into groups. Use it for every number you state. Call it twice in one step to compare two periods.',
     parametersJsonSchema: {
       type: 'object',
-      properties: { ...range, groupBy: { type: 'string', enum: ['category', 'day', 'weekday', 'month', 'payment', 'description'] } },
+      properties: { ...rangeFor(people), groupBy: { type: 'string', enum: ['category', 'day', 'weekday', 'month', 'payment', 'description', ...(people ? ['person'] : [])] } },
     },
   },
   {
@@ -50,7 +53,7 @@ const TOOLS: FunctionDeclaration[] = [
     description: 'Lists single expenses, at most 15. Each has a ref for propose_changes.',
     parametersJsonSchema: {
       type: 'object',
-      properties: { ...range, minAmount: { type: 'number' }, maxAmount: { type: 'number' }, sort: { type: 'string', enum: ['newest', 'highest', 'lowest'] } },
+      properties: { ...rangeFor(people), minAmount: { type: 'number' }, maxAmount: { type: 'number' }, sort: { type: 'string', enum: ['newest', 'highest', 'lowest'] } },
     },
   },
   {
@@ -96,11 +99,13 @@ export const createTools = (data: AgentData) => {
     for (const end of [a.from, a.to]) if (end !== undefined && !isDay(end)) throw new Error('from and to must be real dates written YYYY-MM-DD')
     const unknown = (a.categoryIds ?? []).filter((id: string) => !names.has(id))
     if (unknown.length) throw new Error(`Unknown category ids: ${unknown.join(', ')}`)
+    if (a.addedBy !== undefined && !data.people?.names.includes(a.addedBy)) throw new Error(`Unknown person: ${a.addedBy}`)
     const words = String(a.search ?? '').toLowerCase().split(/\s+/).filter(Boolean)
     return data.expenses.filter(e =>
       (!a.from || e.day >= a.from) && (!a.to || e.day <= a.to) &&
       (!a.categoryIds?.length || a.categoryIds.includes(e.categoryId)) &&
       (!a.paymentMethod || e.paymentMethod === a.paymentMethod) &&
+      (!a.addedBy || e.addedBy === a.addedBy) &&
       (a.minAmount === undefined || e.amount >= a.minAmount) && (a.maxAmount === undefined || e.amount <= a.maxAmount) &&
       words.every(w => `${e.description} ${e.note ?? ''}`.toLowerCase().includes(w)))
   }
@@ -112,6 +117,7 @@ export const createTools = (data: AgentData) => {
     month: e => e.day.slice(0, 7),
     payment: e => e.paymentMethod ?? 'Not noted',
     description: e => e.description.trim().toLowerCase(),
+    ...(data.people && { person: (e: AgentExpense) => e.addedBy ?? 'Not recorded' }),
   }
 
   const toChange = (c: Args): Change => {
@@ -177,7 +183,7 @@ export const createTools = (data: AgentData) => {
         expenses: found.slice(0, 15).map(e => {
           const ref = [...refs].find(([, x]) => x === e)?.[0] ?? `e${refs.size + 1}`
           refs.set(ref, e)
-          return { ref, description: e.description, amount: e.amount, date: e.day, category: names.get(e.categoryId), paymentMethod: e.paymentMethod }
+          return { ref, description: e.description, amount: e.amount, date: e.day, category: names.get(e.categoryId), paymentMethod: e.paymentMethod, ...(data.people && { addedBy: e.addedBy ?? 'not recorded' }) }
         }),
       }
     },
@@ -233,13 +239,16 @@ const describeGoal = ({ name, target, saved, dueDate }: AgentGoal, today: string
   return { name, target, saved, left, dueDate, ...(left > 0 && months > 1 && { neededPerMonth: Math.ceil(left / months) }) }
 }
 
+const describePeople = (people: AgentData['people']) => (people ? `
+These people share all of this: ${JSON.stringify(people.names)}. The one asking now is ${JSON.stringify(people.asking)}; "I" and "me" mean them, "we" means everyone. What is known is who added an expense, not who paid, so say "added". Older expenses may not have it recorded; mention those when they matter. Without a person in the question, answer for everyone together.` : '')
+
 const instructions = (data: AgentData) => `You are the assistant inside Expensio, a personal expense tracker used in India. You answer questions about this user's own spending and suggest changes to it.
 
 Today is ${data.today} (${new Date(`${data.today}T00:00:00Z`).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' })}).
 Monthly budget: ${data.monthlyBudget ?? 'not set'}
 Categories (budget is per month): ${JSON.stringify(data.categories)}
 Savings goals (money set aside, not spending): ${JSON.stringify(data.goals.map(g => describeGoal(g, data.today)))}
-First expense on record: ${data.expenses.at(-1)?.day ?? 'none'}
+First expense on record: ${data.expenses.at(-1)?.day ?? 'none'}${describePeople(data.people)}
 
 Numbers
 - Every amount, count or date you state must come from a tool result in this conversation or from the budgets and goals above. Never add up or estimate yourself; if you need a total, ask summarize_spending for it.
@@ -268,7 +277,7 @@ export const runAgent = async (data: AgentData, messages: ChatMessage[], ask = g
       contents,
       config: {
         systemInstruction: instructions(data),
-        tools: [{ functionDeclarations: TOOLS }],
+        tools: [{ functionDeclarations: toolsFor(data.people) }],
         // The last step has to be an answer
         ...(step === MAX_STEPS && { toolConfig: { functionCallingConfig: { mode: FunctionCallingConfigMode.NONE } } }),
       },

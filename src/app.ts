@@ -7,6 +7,7 @@ import authRoutes from './routes/auth'
 import categoryRoutes from './routes/categories'
 import expenseRoutes from './routes/expenses'
 import goalRoutes from './routes/goals'
+import householdRoutes from './routes/household'
 import aiRoutes from './routes/ai'
 
 const DEFAULT_ORIGINS = 'https://expensio-frontend-two.vercel.app,http://localhost:5173'
@@ -34,6 +35,7 @@ export const createApp = () => {
 
   app.get('/', (_req, res) => { res.json({ message: 'Expensio API running' }) })
   app.use('/auth', authRoutes)
+  app.use('/household', householdRoutes)
   app.use('/ai', aiRoutes) // signed-in and demo use; limits itself
   app.use('/categories', requireAuth, categoryRoutes)
   app.use('/expenses', requireAuth, expenseRoutes)
