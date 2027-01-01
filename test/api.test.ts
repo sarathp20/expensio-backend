@@ -156,6 +156,76 @@ test('changing the password signs out old sessions; deleting the account removes
   assert.equal((await call('GET', '/auth/me', undefined, token)).status, 401)
 })
 
+test('money from goals and debts: linked, limited and never counted twice', async () => {
+  const [me, other] = [await signup('od@test.dev'), await signup('od2@test.dev')]
+  const cat = (await call('GET', '/categories', undefined, me)).body[0].id
+  const spend = (body: object, token = me) => call('POST', '/expenses', { description: 'Medicine', amount: 5000, categoryId: cat, ...body }, token)
+  const od = (await call('POST', '/goals', { kind: 'debt', name: 'Overdraft', target: 100000, saved: 7 }, me)).body
+  assert.deepEqual([od.kind, od.saved, od.moves], ['debt', 0, []])
+  assert.equal((await call('POST', '/goals', { kind: 'x', name: 'a', target: 1 }, me)).status, 400)
+  const money = (id: string, amount: number, from: number) => call('POST', `/goals/${id}/money`, { amount, from }, me)
+  const paid = await money(od.id, 30000, 0)
+  assert.deepEqual([paid.body.saved, paid.body.moves.length, paid.body.moves[0].amount], [30000, 1, 30000])
+
+  // the expense carries the link, the goal itself isn't touched
+  const bill = (await spend({ goalId: od.id })).body
+  assert.equal(bill.goalId, od.id)
+  assert.equal((await call('GET', '/goals', undefined, me)).body[0].saved, 30000)
+  // owed: 100000 - 30000 + 5000
+  assert.match((await money(od.id, 75001, 30000)).body.error, /only owe ₹75,000/)
+  assert.equal((await money(od.id, 75000, 30000)).status, 200)
+  assert.equal((await money(od.id, -200000, 105000)).body.saved, -95000) // a debt may grow past its start
+  assert.equal((await money(od.id, 1, -95000)).body.saved, -94999)
+
+  // savings can't pay for more than they hold, counting what other expenses took
+  const fund = (await call('POST', '/goals', { name: 'Fund', target: 9000, saved: 6000 }, me)).body
+  const id = '11111111-1111-4111-8111-111111111111'
+  assert.equal((await spend({ id, goalId: fund.id })).status, 201)
+  assert.equal((await spend({ id, goalId: fund.id })).status, 200) // sent again after a lost reply
+  assert.match((await spend({ goalId: fund.id, amount: 1000.5 })).body.error, /only ₹1,000 in Fund/)
+  assert.equal((await money(fund.id, -1001, 6000)).status, 400)
+  assert.equal((await call('PUT', `/expenses/${id}`, { amount: 6001 }, me)).status, 400)
+  assert.equal((await call('PUT', `/expenses/${id}`, { amount: 6000 }, me)).status, 200)
+  assert.equal((await call('PUT', `/expenses/${bill.id}`, { goalId: fund.id }, me)).status, 400)
+  assert.equal((await call('PUT', `/expenses/${id}`, { goalId: null }, me)).body.goalId, null)
+  assert.equal((await call('PUT', `/expenses/${id}`, { goalId: od.id }, me)).body.goalId, od.id)
+
+  const theirs = (await call('GET', '/categories', undefined, other)).body[0].id
+  assert.equal((await spend({ categoryId: theirs, goalId: od.id }, other)).status, 400)
+  assert.equal((await call('DELETE', `/goals/${od.id}`, undefined, me)).status, 200)
+  const left = (await call('GET', '/expenses', undefined, me)).body
+  assert.deepEqual(left.map((e: any) => e.goalId), [null, null])
+  assert.equal((await spend({ goalId: od.id })).status, 400)
+})
+
+test('money put into a goal can be dated and taken back', async () => {
+  const [me, other] = [await signup('moves@test.dev'), await signup('moves2@test.dev')]
+  const cat = (await call('GET', '/categories', undefined, me)).body[0].id
+  const goal = (body: object) => call('POST', '/goals', { name: 'G', target: 1000, ...body }, me).then(r => r.body.id)
+  const money = (id: string, amount: number, from: number, date?: string) => call('POST', `/goals/${id}/money`, { amount, from, date }, me)
+  const undo = (id: string, move: string, token = me) => call('DELETE', `/goals/${id}/money/${move}`, undefined, token)
+  const od = await goal({ kind: 'debt' })
+  await money(od, 300.1, 0)
+  const two = (await money(od, 200.2, 300.1, '2026-12-20T06:00:00.000Z')).body
+  assert.deepEqual(two.moves.map((m: any) => m.amount), [300.1, 200.2]) // by the day it happened, not when it was entered
+  assert.equal((await money(od, 1, 500.3, 'x')).status, 400)
+  assert.equal((await undo(od, two.moves[0].id, other)).status, 404)
+  const one = await undo(od, two.moves[0].id)
+  assert.deepEqual([one.body.saved, one.body.moves.length], [200.2, 1])
+  assert.equal((await undo(od, two.moves[0].id)).status, 404)
+  // a loan can't go if that leaves more paid back than was owed
+  const loan = (await money(od, -500, 200.2)).body.moves.find((m: any) => m.amount < 0).id
+  await money(od, 1299.8, -299.8)
+  assert.equal((await undo(od, loan)).status, 400)
+  // nor savings that an expense already used
+  const fund = await goal({})
+  const put = (await money(fund, 100, 0)).body.moves[0].id
+  await call('POST', '/expenses', { description: 'x', amount: 60, categoryId: cat, goalId: fund }, me)
+  assert.equal((await undo(fund, put)).status, 400)
+  const goals = (await call('GET', '/goals', undefined, me)).body
+  assert.deepEqual(goals.map((g: any) => [g.saved, g.moves.length]), [[1000, 3], [100, 1]]) // refused means unchanged
+})
+
 test('goals: private, checked, and money is never counted twice', async () => {
   const [mine, other] = [await signup('goals@test.dev'), await signup('goals2@test.dev')]
   const made = await call('POST', '/goals', { name: ' Goa ', target: 40000, saved: 0, dueDate: '2027-06-01' }, mine)

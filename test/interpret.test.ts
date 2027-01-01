@@ -50,3 +50,9 @@ test('similar past choices come first', () => {
   const h = new Map([['rent', 'a'], ['bus', 'a'], ['coconut oil', 'b']])
   assert.deepEqual(relevantHistory('coconut 40', h, 2).map(e => e.item), ['coconut oil', 'rent'])
 })
+
+test('the goal the money came from must be one they have', () => {
+  const goals = [{ id: 'od', name: 'Overdraft', kind: 'debt' }]
+  const read = (goalId: unknown) => interpret([{ ...base, goalId }], cats, new Map(), today, goals)[0]!.goalId
+  assert.deepEqual([read('od'), read('nope'), read(undefined)], ['od', null, null])
+})

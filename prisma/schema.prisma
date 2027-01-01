@@ -48,6 +48,7 @@ model User {
   joinedAt       DateTime  @default(now()) // when they joined this household
   expenses       Expense[]
   invites        Invite[]
+  goalMoves      GoalMove[]
 
   @@index([householdId])
 }
@@ -83,23 +84,47 @@ model Expense {
   householdId   String?
   user          User?      @relation(fields: [userId], references: [id], onDelete: SetNull)
   userId        String? // only who added it; the household owns it
+  goal          Goal?      @relation(fields: [goalId], references: [id], onDelete: SetNull)
+  goalId        String? // the goal or debt the money came from; null is regular money
 
   @@index([householdId, date])
   @@index([userId])
   @@index([categoryId])
+  @@index([goalId])
 }
 
-// Something the household saves for. `saved` is only a count, separate from expenses.
+// Something the household saves for, or a debt it clears.
+// `saved` is what was put in or paid back by hand. Expenses paid from the goal are not in it: the balance
+// is always worked out as saved minus those, so editing or deleting an expense can't leave it wrong.
+// For a debt, target is what was owed at the start, and what is owed now is target minus that balance.
 model Goal {
-  id          String    @id @default(cuid())
+  id          String     @id @default(cuid())
+  kind        String     @default("save") // save or debt
   name        String
   icon        String?
   target      Float
-  saved       Float     @default(0)
+  saved       Float      @default(0)
   dueDate     String? // YYYY-MM-DD: a calendar day, the same in every time zone
-  createdAt   DateTime  @default(now())
-  household   Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  createdAt   DateTime   @default(now())
+  household   Household  @relation(fields: [householdId], references: [id], onDelete: Cascade)
   householdId String
+  moves       GoalMove[]
+  expenses    Expense[]
 
   @@index([householdId])
+}
+
+// Money put into a goal by hand, or taken out when negative
+model GoalMove {
+  id        String   @id @default(cuid())
+  amount    Float
+  date      DateTime @default(now()) // when it happened, which may be before it was entered
+  createdAt DateTime @default(now())
+  goal      Goal     @relation(fields: [goalId], references: [id], onDelete: Cascade)
+  goalId    String
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  userId    String?
+
+  @@index([goalId])
+  @@index([userId])
 }
