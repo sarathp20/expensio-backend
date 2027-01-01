@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import { Prisma } from '@prisma/client'
 import { prisma } from '../lib/prisma'
+import { assertGoalCovers } from '../lib/goals'
 import { HttpError, amount, date, optionalText, paymentMethod, text } from '../lib/http'
 import { currentUser, householdOf } from '../middleware/auth'
 
@@ -28,6 +29,8 @@ const addedBy = async (householdId: string, self: string, value: unknown) => {
   return member ? member.id : null
 }
 
+const goalIdOf = (value: unknown) => optionalText(value, 'Goal', 64)
+
 router.post('/', async (req, res) => {
   const householdId = householdOf(res)
   const { id } = req.body
@@ -42,7 +45,9 @@ router.post('/', async (req, res) => {
     date: req.body.date === undefined ? new Date() : date(req.body.date),
     paymentMethod: paymentMethod(req.body.paymentMethod),
     note: optionalText(req.body.note, 'Note', 500),
+    goalId: goalIdOf(req.body.goalId),
   }
+  if (data.goalId) await assertGoalCovers(householdId, data.goalId, data.amount, data.id)
   try {
     const created = await prisma.expense.create({ data })
     res.status(201).json(created)
@@ -59,8 +64,16 @@ router.post('/', async (req, res) => {
 router.put('/:id', async (req, res) => {
   const householdId = householdOf(res)
   const b = req.body
+  const where = { id: req.params.id, householdId }
+  if (b.goalId !== undefined || b.amount !== undefined) {
+    const before = await prisma.expense.findUniqueOrThrow({ where })
+    const goalId = b.goalId === undefined ? before.goalId : goalIdOf(b.goalId)
+    const size = b.amount === undefined ? before.amount : amount(b.amount)
+    // Making it smaller always helps, even if the goal was overdrawn from another phone
+    if (goalId && (goalId !== before.goalId || size > before.amount)) await assertGoalCovers(householdId, goalId, size, before.id)
+  }
   res.json(await prisma.expense.update({
-    where: { id: req.params.id, householdId },
+    where,
     data: {
       ...(b.description !== undefined && { description: text(b.description, 'Description', 120) }),
       ...(b.amount !== undefined && { amount: amount(b.amount) }),
@@ -68,6 +81,7 @@ router.put('/:id', async (req, res) => {
       ...(b.date !== undefined && { date: date(b.date) }),
       ...(b.paymentMethod !== undefined && { paymentMethod: paymentMethod(b.paymentMethod) }),
       ...(b.note !== undefined && { note: optionalText(b.note, 'Note', 500) }),
+      ...(b.goalId !== undefined && { goalId: goalIdOf(b.goalId) }),
     },
   }))
 })

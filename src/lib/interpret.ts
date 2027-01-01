@@ -1,6 +1,7 @@
 import { PAYMENT_METHODS } from './http'
 
 export interface CategoryRef { id: string; name: string; icon: string | null; budget?: number | null }
+export interface GoalRef { id: string; name: string; kind: string }
 export interface HistoryEntry { description: string; categoryId: string }
 
 export interface InterpretedExpense {
@@ -14,6 +15,8 @@ export interface InterpretedExpense {
   /** Categories that do not exist yet but would fit */
   newCategories: { name: string; icon: string }[]
   paymentMethod: string | null
+  /** The goal or debt the money came from, only when the message says so */
+  goalId: string | null
 }
 
 const key = (s: string) => s.trim().toLowerCase().replace(/\s+/g, ' ')
@@ -42,7 +45,7 @@ export const fromHistory = (
     if (!item || !categoryId || !ids.has(categoryId) || !(amount > 0)) return null
     return {
       item: labels.get(item) ?? item, amount, date: today, categoryId, matchedBy: 'history' as const,
-      alternatives: [], newCategories: [], paymentMethod: null,
+      alternatives: [], newCategories: [], paymentMethod: null, goalId: null,
     }
   })
   return items.length > 0 && items.every(i => i !== null) ? items : null
@@ -65,7 +68,7 @@ export const isDay = (value: unknown): value is string => {
 
 /** Never trust the model's output as is: every field is checked against what really exists. */
 export const interpret = (
-  raw: unknown, categories: CategoryRef[], history: Map<string, string>, today: string,
+  raw: unknown, categories: CategoryRef[], history: Map<string, string>, today: string, goals: GoalRef[] = [],
 ): InterpretedExpense[] => {
   const list = Array.isArray(raw) ? raw : []
   const ids = new Set(categories.map(c => c.id))
@@ -106,6 +109,7 @@ export const interpret = (
       alternatives: [...alternatives].slice(0, 4),
       newCategories: newCategories.slice(0, 3),
       paymentMethod: PAYMENT_METHODS.includes(entry.paymentMethod) ? entry.paymentMethod : null,
+      goalId: goals.some(g => g.id === entry.goalId) ? entry.goalId : null,
     }]
   })
 }

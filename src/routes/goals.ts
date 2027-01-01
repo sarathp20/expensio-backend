@@ -1,12 +1,11 @@
 import { Router } from 'express'
 import { prisma } from '../lib/prisma'
-import { amount, HttpError, optionalText, text } from '../lib/http'
+import { deleteMove, moveMoney, withMoves } from '../lib/goals'
+import { amount, date, HttpError, optionalText, text } from '../lib/http'
 import { isDay } from '../lib/interpret'
-import { householdOf } from '../middleware/auth'
+import { currentUser, householdOf } from '../middleware/auth'
 
 const router = Router()
-
-const round = (n: number) => Math.round(n * 100) / 100
 
 const dueDate = (value: unknown): string | null => {
   if (value === null || value === undefined || value === '') return null
@@ -18,20 +17,23 @@ const dueDate = (value: unknown): string | null => {
 const savedAmount = (value: unknown) => (value === undefined || value === 0 ? 0 : amount(value, 'Saved amount'))
 
 router.get('/', async (_req, res) => {
-  res.json(await prisma.goal.findMany({ where: { householdId: householdOf(res) }, orderBy: { createdAt: 'asc' } }))
+  res.json(await prisma.goal.findMany({ where: { householdId: householdOf(res) }, orderBy: { createdAt: 'asc' }, include: withMoves }))
 })
 
 router.post('/', async (req, res) => {
-  const { name, icon, target, saved, dueDate: due } = req.body
+  const { kind = 'save', name, icon, target, saved, dueDate: due } = req.body
+  if (kind !== 'save' && kind !== 'debt') throw new HttpError(400, 'Kind is not valid')
   res.status(201).json(await prisma.goal.create({
     data: {
       householdId: householdOf(res),
+      kind,
       name: text(name, 'Name', 40),
       icon: optionalText(icon, 'Icon', 16),
       target: amount(target, 'Target'),
-      saved: savedAmount(saved),
+      saved: kind === 'debt' ? 0 : savedAmount(saved), // a debt starts at what is owed now
       dueDate: dueDate(due),
     },
+    include: withMoves,
   }))
 })
 
@@ -45,22 +47,21 @@ router.put('/:id', async (req, res) => {
       ...(target !== undefined && { target: amount(target, 'Target') }),
       ...(due !== undefined && { dueDate: dueDate(due) }),
     },
+    include: withMoves,
   }))
 })
 
-// Adds money, or takes it out when negative. `from` is the amount the app was showing: if it no longer
-// matches, this is a repeat of a request that got through, or another device was first.
 router.post('/:id/money', async (req, res) => {
-  const where = { id: req.params.id, householdId: householdOf(res) }
   const { amount: change, from } = req.body
   const size = amount(typeof change === 'number' ? Math.abs(change) : change)
-  const saved = round(savedAmount(from) + Math.sign(change) * size)
-  if (saved < 0) throw new HttpError(400, 'There is not that much in this goal')
-  savedAmount(saved)
-  const { count } = await prisma.goal.updateMany({ where: { ...where, saved: from }, data: { saved } })
-  const goal = await prisma.goal.findUniqueOrThrow({ where })
-  if (count === 0) throw new HttpError(409, 'The saved amount had already changed. Check it and try again.')
-  res.json(goal)
+  // Below 0 when a debt grew past what it started at
+  if (typeof from !== 'number' || !Number.isFinite(from) || Math.abs(from) > 1e9) throw new HttpError(400, 'Saved amount is not valid')
+  const when = req.body.date === undefined ? new Date() : date(req.body.date)
+  res.json(await moveMoney(householdOf(res), req.params.id, currentUser(res).id, Math.sign(change) * size, from, when))
+})
+
+router.delete('/:id/money/:moveId', async (req, res) => {
+  res.json(await deleteMove(householdOf(res), req.params.id, req.params.moveId))
 })
 
 router.delete('/:id', async (req, res) => {
